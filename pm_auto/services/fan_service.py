@@ -11,6 +11,7 @@ default_config = {
     "gpio_fan_led_pin": 5,
     "gpio_fan_led": 'follow',
     "gpio_fan_mode": 1,
+    "fan_cooling_level": 0.5,
 }
 
 FANS = [
@@ -20,8 +21,28 @@ FANS = [
     'pwm_fan_speed',
     'gpio_fan_state',
     'gpio_fan_led',
-    'spc_fan_power'
+    'spc_fan_power',
+    'pwm_gpio_fan',
 ]
+
+TEMP_START_MAX = 75
+TEMP_START_MIN = 35
+TEMP_FULL_DELTA = 20
+MIN_FAN_DUTY = 0.20
+
+def _compute_fan_speed(temp: float, coefficient: float) -> float:
+    if coefficient <= 0.0:
+        return 0.0
+    if coefficient >= 1.0:
+        return 1.0
+    t_start = TEMP_START_MAX - coefficient * (TEMP_START_MAX - TEMP_START_MIN)
+    t_full = t_start + TEMP_FULL_DELTA
+    if temp <= t_start:
+        return 0.0
+    if temp >= t_full:
+        return 1.0
+    ratio = (temp - t_start) / TEMP_FULL_DELTA
+    return MIN_FAN_DUTY + ratio * (1.0 - MIN_FAN_DUTY)
 # 5个风扇驱动等级，从高到低
 GPIO_FAN_MODES = ['Always On', 'Performance', 'Cool', 'Balanced', 'Quiet']
 FAN_LEVELS = [
@@ -58,9 +79,10 @@ class FanService:
         self.log = get_logger(__name__)
 
         self.gpio_fan = Fan()
+        self.gpio_pwm_fan = Fan()
         self.spc_fan = Fan()
         self.pwm_fan = Fan()
-        self.config = default_config
+        self.config = default_config.copy()
 
         self.temperature_unit = 'C'
         self.interval = 1
@@ -88,6 +110,12 @@ class FanService:
             self.pwm_fan = PWMFan(log=self.log)
             if not self.pwm_fan.is_ready():
                 self.log.warning("PWM Fan init failed, disable pwm_fan control")
+        if 'pwm_gpio_fan' in fans:
+            pin = self.config["gpio_fan_pin"]
+            self.log.debug(f"Init GPIO PWM Fan with pin: {pin}")
+            self.gpio_pwm_fan = GPIOPWMFan(pin, log=self.log)
+            if not self.gpio_pwm_fan.is_ready():
+                self.log.warning("GPIO PWM Fan init failed, disable pwm_gpio_fan control")
 
         self.level = 0
         self.initial = True
@@ -109,6 +137,11 @@ class FanService:
             self.config["gpio_fan_pin"] = config["gpio_fan_pin"]
             if self.gpio_fan.is_ready():
                 self.gpio_fan.change_pin(config["gpio_fan_pin"])
+            if self.gpio_pwm_fan.is_ready():
+                self.gpio_pwm_fan.change_pin(config["gpio_fan_pin"])
+        if "fan_cooling_level" in config:
+            self.log.debug(f"Update fan_cooling_level to {config['fan_cooling_level']}")
+            self.config["fan_cooling_level"] = float(config["fan_cooling_level"])
         if "gpio_fan_mode" in config:
             self.log.debug(f"Update gpio_fan_mode to {config['gpio_fan_mode']}")
             self.config["gpio_fan_mode"] = config["gpio_fan_mode"]
@@ -153,6 +186,11 @@ class FanService:
                 gpio_fan_state = pwm_fan_level >= self.config['gpio_fan_mode']
                 state["gpio_fan_state"] = gpio_fan_state
                 self.gpio_fan.set(gpio_fan_state)
+            if self.gpio_pwm_fan.is_ready():
+                temperature = self.get_cpu_temperature()
+                duty = _compute_fan_speed(temperature, self.config['fan_cooling_level'])
+                self.gpio_pwm_fan.set_speed(duty)
+                state["pwm_gpio_fan_duty"] = duty
         else:
             temperature = self.get_cpu_temperature()
             self.log.debug(f"cpu temperature: {temperature} \"C")
@@ -174,6 +212,10 @@ class FanService:
                 gpio_fan_state = self.level >= self.config['gpio_fan_mode']
                 state['gpio_fan_state'] = gpio_fan_state
                 self.gpio_fan.set(gpio_fan_state)
+            if self.gpio_pwm_fan.is_ready():
+                duty = _compute_fan_speed(temperature, self.config['fan_cooling_level'])
+                self.gpio_pwm_fan.set_speed(duty)
+                state['pwm_gpio_fan_duty'] = duty
             if self.spc_fan.is_ready():
                 self.spc_fan.set_power(power)
                 state['spc_fan_power'] = power
@@ -202,6 +244,8 @@ class FanService:
     def off(self):
         if self.gpio_fan.is_ready():
             self.gpio_fan.off()
+        if self.gpio_pwm_fan.is_ready():
+            self.gpio_pwm_fan.off()
         if self.spc_fan.is_ready():
             self.spc_fan.off()
         if self.pwm_fan.is_ready():
@@ -211,6 +255,8 @@ class FanService:
     def close(self):
         if self.gpio_fan.is_ready():
             self.gpio_fan.close()
+        if self.gpio_pwm_fan.is_ready():
+            self.gpio_pwm_fan.close()
         if self.spc_fan.is_ready():
             self.spc_fan.close()
         if self.pwm_fan.is_ready():
@@ -476,3 +522,46 @@ class PWMFan(Fan):
         self.off()
         self._is_ready = False
         self.log.debug("PWM Fan closed")
+
+class GPIOPWMFan(Fan):
+    PWM_FREQUENCY = 25000  # Hz — standard PC fan PWM frequency
+
+    def __init__(self, pin, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        try:
+            import gpiozero
+            self.pin = pin
+            self.fan = gpiozero.PWMOutputDevice(pin, frequency=self.PWM_FREQUENCY)
+            self._is_ready = True
+        except Exception as e:
+            self.log.error(f"GPIO PWM Fan init error: {e}")
+            self._is_ready = False
+
+    def change_pin(self, pin):
+        self.fan.close()
+        self.pin = pin
+        try:
+            import gpiozero
+            self.fan = gpiozero.PWMOutputDevice(pin, frequency=self.PWM_FREQUENCY)
+            self._is_ready = True
+        except Exception as e:
+            self.log.error(f"GPIO PWM Fan change_pin error: {e}")
+            self._is_ready = False
+
+    @log_error
+    @check_ready
+    def set_speed(self, duty: float):
+        self.fan.value = max(0.0, min(1.0, duty))
+
+    @log_error
+    @check_ready
+    def off(self):
+        self.fan.value = 0.0
+
+    @log_error
+    @check_ready
+    def close(self):
+        self.off()
+        self._is_ready = False
+        self.fan.close()
+        self.log.debug("GPIO PWM Fan closed")
