@@ -22,6 +22,7 @@ DEFAULT_CONFIG = {
     'gpio_fan_mode': 1,
     'gpio_fan_led_pin': 5,
     "gpio_fan_pin": 6,
+    'fan_cooling_level': 0.5,
     'vibration_switch_pin': 26,
     'vibration_switch_pull_up': False,
 }
